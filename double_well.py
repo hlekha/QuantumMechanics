@@ -8,14 +8,17 @@ import torch
 from torch import nn
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.linalg import eigh_tridiagonal
 
-
+# With λ = 1, the wells are centered at ±f and the barrier is V(0) = f⁴.
 def potential(x, f):
     return (x.square() - f**2).square()
 
 
 def train_state(f, *, odd=False, L=5.0, steps=2000, history=None):
+    """Learn a normalized state on [-L, L] and return its grid, values, and energy."""
+    # One scalar position feature in, one scalar amplitude out.
+    # Tanh gives a smooth function, and double() matches the float64 position grids.
+
     model = nn.Sequential(
         nn.Linear(1, 32),
         nn.Tanh(),
@@ -25,25 +28,43 @@ def train_state(f, *, odd=False, L=5.0, steps=2000, history=None):
     ).double()
 
     def evaluate(grid):
+         # Track x so autograd can compute the spatial derivative dψ/dx.
         x = grid.detach().requires_grad_(True)
         z = x / L
         s = z.square()
 
+        # Both x and -x give the same s. Softplus makes the learned amplitude
+        # smoothly positive, so the network cannot introduce extra nodes.
         amplitude = nn.functional.softplus(model(s))
+
+        # At x = ±L, s = 1 and ψ = 0. This is the finite-domain approximation
+        # to a bound state that decays at large |x|.
         psi = (1 - s) * amplitude
         if odd:
+            # Multiplying by z gives opposite signs on the two sides and
+            # introduces the first excited state's node at x = 0.
             psi = z * psi
 
+        # Each output row depends on its own x value, so differentiating the
+        # sum returns one spatial derivative per point. Keep the derivative
+        # in the graph so energy.backward() can update the network weights.
         dpsi = torch.autograd.grad(psi.sum(), x, create_graph=True)[0]
 
+        # Remove the singleton column to integrate over one position axis.
         position = x[:, 0]
         density = psi[:, 0].square()
         norm_sq = torch.trapezoid(density, position)
+
+        # Rayleigh quotient: integrated kinetic plus potential energy,
+        # divided by the squared norm. With ħ = 1 and m = 0.5, the kinetic
+        # coefficient is 1. Integration by parts gives the (dψ/dx)² term.
+        # Minimizing within the even or odd class targets that class's lowest energy.
         energy = torch.trapezoid(
             dpsi[:, 0].square() + potential(position, f) * density,
             position,
         ) / norm_sq
 
+         # The returned ψ has unit integrated probability on this grid.
         return energy, psi[:, 0] / norm_sq.sqrt()
 
     grid = torch.linspace(-L, L, 501, dtype=torch.float64).reshape(-1, 1)
@@ -53,16 +74,23 @@ def train_state(f, *, odd=False, L=5.0, steps=2000, history=None):
         optimizer.zero_grad()
         energy, psi = evaluate(grid)
         if history is not None:
+            # Log the scalar energy and a few normalized wavefunction snapshots
+            # before each update. Step 0 is the untrained network.
             history["loss"].append(energy.item())
             if step in (0, 25, 100, 250, 1000, 3000):
                 history["psi"].append((step, psi.detach().numpy().copy()))
+
+        # Differentiate the energy with respect to the weights, then update them.
         energy.backward()
         optimizer.step()
 
+     # Reevaluate the trained state on a finer grid for plotting and reporting.
     plot_grid = torch.linspace(-L, L, 2001, dtype=torch.float64).reshape(-1, 1)
     energy, psi = evaluate(plot_grid)
     return plot_grid[:, 0].numpy(), psi.detach().numpy(), energy.item()
 
+# Train separate even and odd networks for the paper-matched case f² = 2.
+# The seed makes the initial network weights reproducible in the same setup.
 torch.manual_seed(0)
 h0 = {"loss": [], "psi": []}
 h1 = {"loss": [], "psi": []}
@@ -73,36 +101,7 @@ _, psi1, E1 = train_state(f=f, odd=True, steps=5000, history=h1)
 V = (x**2 - f**2)**2
 
 
-f2 = 2.0
 
-drift = 2 * np.gradient(np.log(np.abs(psi0) + 1e-12), x)
-rng = np.random.default_rng(1)
-dt, q = 0.005, 1.0
-path = np.empty(7500)              
-for i in range(path.size):
-    for _ in range(20):
-        q += np.interp(q, x, drift) * dt + np.sqrt(2 * dt) * rng.standard_normal()
-        q = np.clip(q, -4, 4)
-    path[i] = q
-
-g = np.linspace(-5, 5, 2001)[1:-1]
-h = g[1] - g[0]
-_, v = eigh_tridiagonal(2/h**2 + (g**2 - f2)**2, -np.ones(g.size - 1)/h**2,
-                        select="i", select_range=(0, 0))
-
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
-
-ax1.plot(np.arange(750) * 0.1, path[-750:], lw=1)
-ax1.set(title="Equilibrium path", xlabel=r"$\tau$", ylabel="x")
-
-ax2.hist(path, bins=60, density=True, alpha=0.6, label="NN-sampled paths")
-ax2.plot(g, v[:, 0]**2 / h, "r-", lw=1.8, label="exact (finite-difference Schrödinger)")
-ax2.set(title="Ground state distribution", xlabel="x",
-        ylabel=r"$|\psi_0(x)|^2$", xlim=(-3, 3))
-ax2.legend()
-
-plt.tight_layout()
-plt.show()
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
 
 ax1.plot(x, psi0, label=f"ψ0 (E0={E0:.4f})")
