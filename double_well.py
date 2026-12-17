@@ -1,12 +1,14 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[1]:
+# In[6]:
 
 
 import torch
 from torch import nn
 import matplotlib.pyplot as plt
+import numpy as np
+from scipy.linalg import eigh_tridiagonal
 
 
 def potential(x, f):
@@ -45,7 +47,7 @@ def train_state(f, *, odd=False, L=5.0, steps=2000):
         return energy, psi[:, 0] / norm_sq.sqrt()
 
     grid = torch.linspace(-L, L, 501, dtype=torch.float64).reshape(-1, 1)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
 
     for _ in range(steps):
         optimizer.zero_grad()
@@ -58,12 +60,46 @@ def train_state(f, *, odd=False, L=5.0, steps=2000):
     return plot_grid[:, 0].numpy(), psi.detach().numpy(), energy.item()
 
 torch.manual_seed(0)
-x, psi0, E0 = train_state(f=1)
+x, psi0, E0 = train_state(f=2**0.5, steps=5000)
 
-f = 1
-_, psi1, E1 = train_state(f=f, odd=True)
+f = 2**0.5
+_, psi1, E1 = train_state(f=f, odd=True, steps=5000)
 V = (x**2 - f**2)**2
 
+
+f2 = 2.0
+
+# 1) paths sampled from the network's psi0
+drift = 2 * np.gradient(np.log(np.abs(psi0) + 1e-12), x)
+rng = np.random.default_rng(1)
+dt, q = 0.005, 1.0
+path = np.empty(7500)              # 10 x 750 points, spacing 0.1
+for i in range(path.size):
+    for _ in range(20):
+        q += np.interp(q, x, drift) * dt + np.sqrt(2 * dt) * rng.standard_normal()
+        q = np.clip(q, -4, 4)
+    path[i] = q
+
+# 2) finite-difference reference
+g = np.linspace(-5, 5, 2001)[1:-1]
+h = g[1] - g[0]
+_, v = eigh_tridiagonal(2/h**2 + (g**2 - f2)**2, -np.ones(g.size - 1)/h**2,
+                        select="i", select_range=(0, 0))
+
+# 3) their two panels
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
+
+ax1.plot(np.arange(750) * 0.1, path[-750:], lw=1)
+ax1.set(title="Equilibrium path", xlabel=r"$\tau$", ylabel="x")
+
+ax2.hist(path, bins=60, density=True, alpha=0.6, label="NN-sampled paths")
+ax2.plot(g, v[:, 0]**2 / h, "r-", lw=1.8, label="exact (finite-difference Schrödinger)")
+ax2.set(title="Ground state distribution", xlabel="x",
+        ylabel=r"$|\psi_0(x)|^2$", xlim=(-3, 3))
+ax2.legend()
+
+plt.tight_layout()
+plt.show()
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
 
 ax1.plot(x, psi0, label=f"ψ0 (E0={E0:.4f})")
@@ -81,8 +117,18 @@ for ax in (ax1, ax2):
     ax.set_xlim(-3, 3)
     ax.set_xlabel("x")
     ax.legend()
-
+plt.figure()
+plt.plot(x, psi0**2, label="|ψ0|²")
+plt.plot(x, psi1**2, label="|ψ1|²")
+plt.xlim(-3, 3); plt.xlabel("x"); plt.ylabel("probability density")
+plt.legend(); plt.show()
 plt.tight_layout()
 plt.show()
-print(f"E0 = {E0:.6f}  |  reference ≈ 1.137786")
+print(f"E0 = {E0:.6f}  |  reference ≈ 2.2896")
+
+
+# In[ ]:
+
+
+
 
