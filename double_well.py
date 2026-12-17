@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[6]:
+# In[10]:
 
 
 import torch
@@ -15,7 +15,7 @@ def potential(x, f):
     return (x.square() - f**2).square()
 
 
-def train_state(f, *, odd=False, L=5.0, steps=2000):
+def train_state(f, *, odd=False, L=5.0, steps=2000, history=None):
     model = nn.Sequential(
         nn.Linear(1, 32),
         nn.Tanh(),
@@ -49,9 +49,13 @@ def train_state(f, *, odd=False, L=5.0, steps=2000):
     grid = torch.linspace(-L, L, 501, dtype=torch.float64).reshape(-1, 1)
     optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
 
-    for _ in range(steps):
+    for step in range(steps):
         optimizer.zero_grad()
-        energy, _ = evaluate(grid)
+        energy, psi = evaluate(grid)
+        if history is not None:
+            history["loss"].append(energy.item())
+            if step in (0, 25, 100, 250, 1000, 3000):
+                history["psi"].append((step, psi.detach().numpy().copy()))
         energy.backward()
         optimizer.step()
 
@@ -60,33 +64,32 @@ def train_state(f, *, odd=False, L=5.0, steps=2000):
     return plot_grid[:, 0].numpy(), psi.detach().numpy(), energy.item()
 
 torch.manual_seed(0)
-x, psi0, E0 = train_state(f=2**0.5, steps=5000)
+h0 = {"loss": [], "psi": []}
+h1 = {"loss": [], "psi": []}
+x, psi0, E0 = train_state(f=2**0.5, steps=5000, history=h0)
 
 f = 2**0.5
-_, psi1, E1 = train_state(f=f, odd=True, steps=5000)
+_, psi1, E1 = train_state(f=f, odd=True, steps=5000, history=h1)
 V = (x**2 - f**2)**2
 
 
 f2 = 2.0
 
-# 1) paths sampled from the network's psi0
 drift = 2 * np.gradient(np.log(np.abs(psi0) + 1e-12), x)
 rng = np.random.default_rng(1)
 dt, q = 0.005, 1.0
-path = np.empty(7500)              # 10 x 750 points, spacing 0.1
+path = np.empty(7500)              
 for i in range(path.size):
     for _ in range(20):
         q += np.interp(q, x, drift) * dt + np.sqrt(2 * dt) * rng.standard_normal()
         q = np.clip(q, -4, 4)
     path[i] = q
 
-# 2) finite-difference reference
 g = np.linspace(-5, 5, 2001)[1:-1]
 h = g[1] - g[0]
 _, v = eigh_tridiagonal(2/h**2 + (g**2 - f2)**2, -np.ones(g.size - 1)/h**2,
                         select="i", select_range=(0, 0))
 
-# 3) their two panels
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
 
 ax1.plot(np.arange(750) * 0.1, path[-750:], lw=1)
@@ -122,9 +125,27 @@ plt.plot(x, psi0**2, label="|ψ0|²")
 plt.plot(x, psi1**2, label="|ψ1|²")
 plt.xlim(-3, 3); plt.xlabel("x"); plt.ylabel("probability density")
 plt.legend(); plt.show()
+xt = np.linspace(-5, 5, 501)
+fig, axes = plt.subplots(2, 2, figsize=(11, 7))
+
+for row, (hist, final, exact, name) in enumerate(
+        [(h0, psi0, 2.289647, "ψ0"), (h1, psi1, 2.752074, "ψ1")]):
+    ax_l, ax_p = axes[row]
+
+    ax_l.semilogy(np.abs(np.array(hist["loss"]) - exact))
+    ax_l.set(title=f"{name}: loss error", xlabel="step")
+
+    for step, psi in hist["psi"]:
+        ax_p.plot(xt, psi, label=f"step {step}")
+    ax_p.plot(x, final, "k--", label="final")
+    ax_p.set(title=f"{name} during training", xlabel="x", ylabel="ψ(x)", xlim=(-3, 3))
+    ax_p.legend(fontsize=8)
+
 plt.tight_layout()
 plt.show()
 print(f"E0 = {E0:.6f}  |  reference ≈ 2.2896")
+print(f"<x^{2}> =", np.trapezoid(x**2 * psi0**2, x))
+print(f"<x^{4}> =", np.trapezoid(x**4 * psi0**2, x))
 
 
 # In[ ]:
